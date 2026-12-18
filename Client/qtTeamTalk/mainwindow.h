@@ -251,6 +251,8 @@ private:
     /* 'mode' is mask of 'AudioStorageMode' */
     void updateAudioStorage(bool enable, AudioStorageMode mode);
     void updateAudioConfig();
+    void applyLatencyCatchUp(int userid);
+    void updateLatencyCatchUp();
     void speakClientStats();
     bool sendDesktopWindow();
     void restartSendDesktopWindowTimer();

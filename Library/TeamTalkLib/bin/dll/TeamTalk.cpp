@@ -1818,6 +1818,29 @@ TEAMTALKDLL_API TTBOOL TT_SetUserAudioStreamBufferSize(IN TTInstance* lpTTInstan
     return FALSE;
 }
 
+TEAMTALKDLL_API TTBOOL TT_SetUserAudioStreamCatchUp(IN TTInstance* lpTTInstance,
+                                                    IN INT32 nUserID,
+                                                    IN StreamTypes uStreamType,
+                                                    IN AudioCatchUpMode nMode)
+{
+    clientnode_t clientnode;
+    GET_CLIENTNODE_RET(clientnode, lpTTInstance, FALSE);
+
+    if (uStreamType != STREAMTYPE_VOICE && uStreamType != STREAMTYPE_MEDIAFILE_AUDIO)
+        return FALSE;
+    if (nMode != AUDIOCATCHUP_NONE && nMode != AUDIOCATCHUP_SKIP && nMode != AUDIOCATCHUP_SPEEDUP)
+        return FALSE;
+
+    clientuser_t const user = clientnode->GetUser(nUserID);
+    if(user)
+    {
+        user->SetAudioStreamCatchUp(static_cast<teamtalk::StreamType>(uStreamType),
+                                    static_cast<teamtalk::AudioCatchUp>(nMode));
+        return TRUE;
+    }
+    return FALSE;
+}
+
 TEAMTALKDLL_API AudioBlock* TT_AcquireUserAudioBlock(IN TTInstance* lpTTInstance,
                                                      IN StreamTypes uStreamTypes,
                                                      IN INT32 nUserID)

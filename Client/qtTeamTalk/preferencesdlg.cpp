@@ -598,6 +598,13 @@ void PreferencesDlg::initSoundSystemTab()
     initDevices();
     ui.mediavsvoiceSlider->setValue(ttSettings->value(SETTINGS_SOUND_MEDIASTREAM_VOLUME,
                                                       SETTINGS_SOUND_MEDIASTREAM_VOLUME_DEFAULT).toInt());
+
+    ui.catchupBox->clear();
+    ui.catchupBox->addItem(tr("Keep delay (TeamTalk default)"), AUDIOCATCHUP_NONE);
+    ui.catchupBox->addItem(tr("Skip delayed audio"), AUDIOCATCHUP_SKIP);
+    ui.catchupBox->addItem(tr("Speed up playback"), AUDIOCATCHUP_SPEEDUP);
+    setCurrentItemData(ui.catchupBox, ttSettings->value(SETTINGS_SOUND_LATENCYCATCHUP,
+                                                        SETTINGS_SOUND_LATENCYCATCHUP_DEFAULT).toInt());
 }
 
 void PreferencesDlg::initSoundEventsTab()
@@ -965,6 +972,7 @@ void PreferencesDlg::slotSaveChanges()
         ttSettings->setValueOrClear(SETTINGS_SOUND_DENOISING, ui.denoisingBox->isChecked(), SETTINGS_SOUND_DENOISING_DEFAULT);
 
         ttSettings->setValueOrClear(SETTINGS_SOUND_MEDIASTREAM_VOLUME, ui.mediavsvoiceSlider->value(), SETTINGS_SOUND_MEDIASTREAM_VOLUME_DEFAULT);
+        ttSettings->setValueOrClear(SETTINGS_SOUND_LATENCYCATCHUP, getCurrentItemData(ui.catchupBox, SETTINGS_SOUND_LATENCYCATCHUP_DEFAULT).toInt(), SETTINGS_SOUND_LATENCYCATCHUP_DEFAULT);
 
         if (sndsysinit)
         {
@@ -1364,6 +1372,7 @@ void PreferencesDlg::slotSoundDefaults()
     ui.agcBox->setChecked(DEFAULT_AGC_ENABLE);
     ui.denoisingBox->setChecked(DEFAULT_DENOISE_ENABLE);
     ui.mediavsvoiceSlider->setValue(SETTINGS_SOUND_MEDIASTREAM_VOLUME_DEFAULT);
+    setCurrentItemData(ui.catchupBox, SETTINGS_SOUND_LATENCYCATCHUP_DEFAULT);
 }
 
 void PreferencesDlg::slotBrowseSoundEvent()

@@ -241,6 +241,9 @@ namespace teamtalk {
         void SetAudioStreamBufferSize(StreamType stream_type, int msec);
         int GetAudioStreamBufferSize(StreamType stream_type) const;
 
+        void SetAudioStreamCatchUp(StreamType stream_type, AudioCatchUp mode);
+        AudioCatchUp GetAudioStreamCatchUp(StreamType stream_type) const;
+
 
     private:
         audio_player_t LaunchAudioPlayer(const teamtalk::AudioCodec& codec,
@@ -269,6 +272,7 @@ namespace teamtalk {
         audio_player_t m_voice_player;
         bool m_voice_active = false;
         int m_voice_buf_msec = VOICE_BUFFER_MSEC;
+        AudioCatchUp m_voice_catchup = AUDIOCATCHUP_NONE;
         JitterCalculator m_jitter_calculator;
         std::queue<audiopacket_t> m_jitterbuffer;
 
@@ -281,6 +285,7 @@ namespace teamtalk {
         audio_player_t m_audiofile_player;
         bool m_audiofile_active = false;
         int m_media_buf_msec = MEDIAFILE_BUFFER_MSEC;
+        AudioCatchUp m_media_catchup = AUDIOCATCHUP_NONE;
 
         //video file playback
 #if defined(ENABLE_VPX)

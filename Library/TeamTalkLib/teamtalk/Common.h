@@ -309,6 +309,13 @@ namespace teamtalk {
 
     using StreamTypes = uint32_t;
 
+    enum AudioCatchUp //ensure DLL compliance
+    {
+        AUDIOCATCHUP_NONE    = 0,
+        AUDIOCATCHUP_SKIP    = 1,
+        AUDIOCATCHUP_SPEEDUP = 2,
+    };
+
 
     enum FileTransferStatus
     {
