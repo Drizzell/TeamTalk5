@@ -1101,6 +1101,9 @@ void ClientUser::SetJitterControl(const StreamType stream_type, const JitterCont
         return;
 
     m_jitter_calculator.SetConfig(config);
+    // the fixed jitter delay must not be removed by catch-up
+    if (m_voice_player)
+        m_voice_player->SetCatchUpReserveMSec(config.fixedDelayMSec);
 }
 
 bool ClientUser::GetJitterControl(const StreamType stream_type, JitterControlConfig& config)
@@ -1471,6 +1474,12 @@ bool ClientUser::LaunchVoicePlayer(const teamtalk::AudioCodec& codec,
 
     SetDirtyProps();
     m_voice_player->SetAudioBufferSize(GetAudioStreamBufferSize(STREAMTYPE_VOICE));
+    m_voice_player->SetCatchUpMode(m_voice_catchup);
+    {
+        JitterControlConfig jcfg;
+        m_jitter_calculator.GetConfig(jcfg);
+        m_voice_player->SetCatchUpReserveMSec(jcfg.fixedDelayMSec);
+    }
 
     //start timer to monitor when to stop stream
     if(!m_clientnode->TimerExists(USER_TIMER_VOICE_PLAYBACK_ID, GetUserID()))
@@ -1500,6 +1509,7 @@ bool ClientUser::LaunchAudioFilePlayer(const teamtalk::AudioCodec& codec,
 
     SetDirtyProps();
     m_audiofile_player->SetAudioBufferSize(GetAudioStreamBufferSize(STREAMTYPE_MEDIAFILE_AUDIO));
+    m_audiofile_player->SetCatchUpMode(m_media_catchup);
 
     //start timer to monitor when to stop stream
     if(!m_clientnode->TimerExists(USER_TIMER_MEDIAFILE_AUDIO_PLAYBACK_ID, GetUserID()))
@@ -1842,6 +1852,38 @@ void ClientUser::SetAudioStreamBufferSize(StreamType stream_type, int msec)
     default :
         TTASSERT(0);
         break;
+    }
+}
+
+void ClientUser::SetAudioStreamCatchUp(StreamType stream_type, AudioCatchUp mode)
+{
+    switch(stream_type)
+    {
+    case STREAMTYPE_VOICE :
+        m_voice_catchup = mode;
+        if (m_voice_player)
+            m_voice_player->SetCatchUpMode(mode);
+        break;
+    case STREAMTYPE_MEDIAFILE_AUDIO :
+        m_media_catchup = mode;
+        if (m_audiofile_player)
+            m_audiofile_player->SetCatchUpMode(mode);
+        break;
+    default :
+        break;
+    }
+}
+
+AudioCatchUp ClientUser::GetAudioStreamCatchUp(StreamType stream_type) const
+{
+    switch(stream_type)
+    {
+    case STREAMTYPE_VOICE :
+        return m_voice_catchup;
+    case STREAMTYPE_MEDIAFILE_AUDIO :
+        return m_media_catchup;
+    default :
+        return AUDIOCATCHUP_NONE;
     }
 }
 

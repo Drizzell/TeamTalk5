@@ -45,12 +45,24 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <vector>
 
 constexpr auto STOPPED_TALKING_DELAY = 500; //msec
+// How long to observe the playout buffer before deciding whether
+// there is a standing excess of buffered audio which can be removed
+constexpr auto CATCHUP_WINDOW_MSEC = 2000;
+// Network jitter is estimated from the latest packet in each window
+// during the last 30 seconds (15 windows). The third worst window is
+// used so a single event (e.g. a Wi-Fi stall or a delay spike lasting
+// up to 2 windows) does not count as jitter and its latency is removed
+// completely, while recurring jitter is kept as reserve.
+constexpr auto CATCHUP_JITTER_HISTORY_WINDOWS = 15;
+constexpr auto CATCHUP_JITTER_RANK = 3;
+constexpr auto CATCHUP_MAX_JITTER_RESERVE_MSEC = 500;
 
 namespace teamtalk {
 
@@ -108,6 +120,13 @@ namespace teamtalk {
 
         void SetAudioBufferSize(int msec);
 
+        // Remove standing latency which builds up in the playout
+        // buffer after network outages, see AudioCatchUp
+        void SetCatchUpMode(AudioCatchUp mode);
+        AudioCatchUp GetCatchUpMode() const { return m_catchup_mode; }
+        // Buffered audio which should not be removed (e.g. fixed jitter delay)
+        void SetCatchUpReserveMSec(int msec);
+
         int GetNumAudioPacketsRecv(bool reset);
         int GetNumAudioPacketsLost(bool reset);
 
@@ -120,6 +139,16 @@ namespace teamtalk {
         virtual void Reset();
 
     private:
+        bool DecodeNextPacket(short* output_buffer, int n_samples);
+        void UpdateCatchUp();
+        void SkipExcess();
+        bool PlaySpeedUp(short* output_buffer, int n_samples);
+        void CompressFifo(size_t newframe_offset);
+        int GetFifoMSec() const;
+        void ResetCatchUp();
+        void CatchUpPacketArrived(uint16_t pkt_no, int stream_id);
+        int GetJitterReserveMSec() const;
+
         int m_userid = 0;
         StreamType m_streamtype = STREAMTYPE_NONE;
         soundsystem::soundsystem_t m_sndsys;
@@ -156,6 +185,26 @@ namespace teamtalk {
         using fragments_queue_t = std::map<uint16_t, audiofragments_t>;
         fragments_queue_t m_audfragments;
         std::recursive_mutex m_mutex;
+
+        //catch-up of standing latency
+        AudioCatchUp m_catchup_mode = AUDIOCATCHUP_NONE;
+        int m_catchup_reserve_msec = 0;
+        bool m_cu_window_active = false;
+        uint32_t m_cu_window_start = 0;
+        int m_cu_min_level_msec = 0;
+        int m_cu_excess_samples = 0; //per channel
+        bool m_cu_fadein = false;
+        //packet arrival jitter
+        int m_cu_arr_stream = 0;
+        uint32_t m_cu_arr_t0 = 0;
+        int64_t m_cu_arr_index = 0;
+        uint16_t m_cu_arr_last_pkt = 0;
+        uint32_t m_cu_arr_block_start = 0;
+        int64_t m_cu_arr_block_min = 0;
+        std::deque<int64_t> m_cu_arr_block_mins; //drift-tolerant reference
+        std::deque<int> m_cu_jitter_hist;        //latest packet (msec) per window
+        int m_cu_window_max_jitter = 0;
+        std::vector<short> m_cu_fifo; //decoded, not yet played (interleaved)
     };
 
     using audio_player_t = std::shared_ptr< AudioPlayer >;

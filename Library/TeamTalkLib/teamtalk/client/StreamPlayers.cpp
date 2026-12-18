@@ -29,9 +29,11 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -160,6 +162,7 @@ void AudioPlayer::Reset()
     m_buffer.clear();
     m_play_pkt_no = 0;
     m_stream_id = 0;
+    ResetCatchUp();
 
     //do not reset play time since they're used by ClientUser to check
     //how long the player has been inactive.
@@ -299,6 +302,10 @@ void AudioPlayer::AddPacket(const teamtalk::AudioPacket& packet)
     if(packet.GetStreamID() == 0)
         return;
 
+    // also measure packets which arrive too late to be played
+    if (m_catchup_mode != AUDIOCATCHUP_NONE)
+        CatchUpPacketArrived(pkt_no, packet.GetStreamID());
+
     if ((GetStreamID() != 0) && W16_LT(pkt_no, m_play_pkt_no))
     {
         MYTRACE(TTEXT("User #%d, packet %d arrived too late\n"), m_userid, pkt_no);
@@ -369,17 +376,45 @@ void AudioPlayer::AddPacket(const teamtalk::AudioPacket& packet)
     //    packet_number, m_play_pkt_no);
 }
 
+bool AudioPlayer::DecodeNextPacket(short* output_buffer, int n_samples)
+{
+    // m_mutex must be held and m_buffer must not be empty
+    MYTRACE_COND(DEBUG_PLAYBACK,
+                 TTEXT("User #%d, streamtype %u, stream id %d, cur_pkt %d, max pkt %d, tm: %u\n"),
+                 m_userid, m_streamtype, GetStreamID(), m_play_pkt_no, m_buffer.rbegin()->first,
+                 GETTIMESTAMP());
+
+    if(DecodeFrame(m_buffer[m_play_pkt_no], output_buffer, n_samples))
+    {
+        m_played_packet_time = m_buffer[m_play_pkt_no].timestamp;
+        MYTRACE_COND(GetStreamID() != m_buffer[m_play_pkt_no].stream_id,
+                     TTEXT("User #%d started new audio stream %d\n"), m_userid, 
+                     m_buffer[m_play_pkt_no].stream_id);
+        m_stream_id = m_buffer[m_play_pkt_no].stream_id;
+    }
+    else
+    {
+        m_audiopacket_lost++;
+    }
+
+    //clear slot
+    m_buffer.erase(m_play_pkt_no);
+
+    //increment packet number to be played next time
+    m_play_pkt_no++;
+    return true;
+}
+
 bool AudioPlayer::PlayBuffer(short* output_buffer, int n_samples)
 {
     wguard_t const g(m_mutex);
     bool played = false;
 
-    //play until last packet arrived
     if(!m_buffer.empty())
     {
         TTASSERT(W16_GEQ(m_buffer.begin()->first, m_play_pkt_no));
 
-        while((GetStreamID() != 0) && GetBufferedAudioMSec() > m_buffer_msec)
+        while((GetStreamID() != 0) && GetBufferedAudioMSec() > m_buffer_msec && !m_buffer.empty())
         {
             MYTRACE(TTEXT("User #%d, dropped packet %d, max %d\n"), 
                     m_userid, m_buffer.begin()->first, m_buffer.rbegin()->first);
@@ -392,36 +427,39 @@ bool AudioPlayer::PlayBuffer(short* output_buffer, int n_samples)
                 m_play_pkt_no = m_buffer.begin()->first;
             }
         }
-
-        MYTRACE_COND(DEBUG_PLAYBACK,
-                     TTEXT("User #%d, streamtype %u, stream id %d, cur_pkt %d, max pkt %d, tm: %u\n"),
-                     m_userid, m_streamtype, GetStreamID(), m_play_pkt_no, m_buffer.rbegin()->first,
-                     GETTIMESTAMP());
-
-        if(DecodeFrame(m_buffer[m_play_pkt_no], output_buffer, n_samples))
-        {
-            m_played_packet_time = m_buffer[m_play_pkt_no].timestamp;
-            MYTRACE_COND(GetStreamID() != m_buffer[m_play_pkt_no].stream_id,
-                         TTEXT("User #%d started new audio stream %d\n"), m_userid, 
-                         m_buffer[m_play_pkt_no].stream_id);
-            m_stream_id = m_buffer[m_play_pkt_no].stream_id;
-        }
-        else
-        {
-            m_audiopacket_lost++;
-        }
-
-        //clear slot
-        m_buffer.erase(m_play_pkt_no);
-
-        //increment packet number to be played next time
-        m_play_pkt_no++;
-        played = true;
     }
-    else
+
+    if (m_catchup_mode != AUDIOCATCHUP_NONE)
+        UpdateCatchUp();
+
+    if (m_catchup_mode == AUDIOCATCHUP_SPEEDUP)
+    {
+        played = PlaySpeedUp(output_buffer, n_samples);
+    }
+    else if (!m_buffer.empty())
+    {
+        played = DecodeNextPacket(output_buffer, n_samples);
+
+        if (m_cu_fadein)
+        {
+            // soften the discontinuity after skipping audio
+            int const channels = GetAudioCodecChannels(GetAudioCodec());
+            int const ramp = std::min(n_samples, GetAudioCodecSampleRate(GetAudioCodec()) * 5 / 1000);
+            for (int i=0;i<ramp;i++)
+            {
+                for (int c=0;c<channels;c++)
+                {
+                    short& smp = output_buffer[(i * channels) + c];
+                    smp = static_cast<short>((smp * i) / ramp);
+                }
+            }
+            m_cu_fadein = false;
+        }
+    }
+
+    if (!played)
     {
         memset(output_buffer, 0, GetAudioCodecCbBytes(GetAudioCodec()));
-        played = false;
         
         MYTRACE_COND(DEBUG_PLAYBACK,
                      TTEXT("No packets available for playback for user #%d. Current packet: %d\n"),
@@ -441,6 +479,333 @@ bool AudioPlayer::PlayBuffer(short* output_buffer, int n_samples)
     }
 
     return played;
+}
+
+void AudioPlayer::SetCatchUpMode(AudioCatchUp mode)
+{
+    wguard_t const g(m_mutex);
+    if (mode != m_catchup_mode)
+    {
+        m_catchup_mode = mode;
+        ResetCatchUp();
+        m_cu_arr_stream = 0;
+        m_cu_jitter_hist.clear();
+    }
+}
+
+void AudioPlayer::SetCatchUpReserveMSec(int msec)
+{
+    wguard_t const g(m_mutex);
+    m_catchup_reserve_msec = std::max(msec, 0);
+}
+
+void AudioPlayer::CatchUpPacketArrived(uint16_t pkt_no, int stream_id)
+{
+    int const cb_msec = GetAudioCodecCbMillis(GetAudioCodec());
+    if (cb_msec <= 0)
+        return;
+
+    uint32_t const now = GETTIMESTAMP();
+    if (stream_id != m_cu_arr_stream)
+    {
+        // new stream, i.e. new reference. Keep jitter history.
+        m_cu_arr_stream = stream_id;
+        m_cu_arr_t0 = now;
+        m_cu_arr_index = 0;
+        m_cu_arr_last_pkt = pkt_no;
+        m_cu_arr_block_start = now;
+        m_cu_arr_block_min = 0;
+        m_cu_arr_block_mins.clear();
+    }
+    else
+    {
+        auto const diff = static_cast<int16_t>(pkt_no - m_cu_arr_last_pkt);
+        if (diff <= 0)
+            return; // reordered or duplicate
+        m_cu_arr_index += diff;
+        m_cu_arr_last_pkt = pkt_no;
+    }
+
+    // how late is this packet compared to its scheduled time
+    int64_t const late = static_cast<int64_t>(static_cast<uint32_t>(now - m_cu_arr_t0)) -
+        (m_cu_arr_index * cb_msec);
+
+    // reference is the earliest arrival during the last 10 seconds
+    // (tolerates clock drift between sender and receiver)
+    if (W32_GEQ(now, m_cu_arr_block_start + 2000))
+    {
+        m_cu_arr_block_mins.push_back(m_cu_arr_block_min);
+        if (m_cu_arr_block_mins.size() > 5)
+            m_cu_arr_block_mins.pop_front();
+        m_cu_arr_block_start = now;
+        m_cu_arr_block_min = late;
+    }
+    else
+    {
+        m_cu_arr_block_min = std::min(m_cu_arr_block_min, late);
+    }
+    int64_t ref = m_cu_arr_block_min;
+    for (auto const m : m_cu_arr_block_mins)
+        ref = std::min(ref, m);
+
+    int const jitter = static_cast<int>(std::min<int64_t>(late - ref, 60000));
+    m_cu_window_max_jitter = std::max(m_cu_window_max_jitter, jitter);
+}
+
+int AudioPlayer::GetJitterReserveMSec() const
+{
+    if (m_cu_jitter_hist.size() < CATCHUP_JITTER_RANK)
+        return 0;
+    std::vector<int> v(m_cu_jitter_hist.begin(), m_cu_jitter_hist.end());
+    auto const nth = v.begin() + (CATCHUP_JITTER_RANK - 1);
+    std::nth_element(v.begin(), nth, v.end(), std::greater<>());
+    return std::min(*nth, static_cast<int>(CATCHUP_MAX_JITTER_RESERVE_MSEC));
+}
+
+void AudioPlayer::ResetCatchUp()
+{
+    m_cu_window_active = false;
+    m_cu_window_max_jitter = 0;
+    m_cu_window_start = 0;
+    m_cu_min_level_msec = 0;
+    m_cu_excess_samples = 0;
+    m_cu_fadein = false;
+    m_cu_fifo.clear();
+}
+
+int AudioPlayer::GetFifoMSec() const
+{
+    int const channels = GetAudioCodecChannels(GetAudioCodec());
+    int const samplerate = GetAudioCodecSampleRate(GetAudioCodec());
+    if (channels <= 0 || samplerate <= 0)
+        return 0;
+    return static_cast<int>((m_cu_fifo.size() / channels) * 1000 / samplerate);
+}
+
+// Latency which builds up in the playout buffer (e.g. after a Wi-Fi
+// stall where audio packets are delivered in a burst, or after lost
+// packets which are concealed one by one) is never given back since
+// exactly one packet is played per callback. Measure the lowest
+// amount of buffered audio during CATCHUP_WINDOW_MSEC and if more
+// than two packets (plus reserves) was buffered for the whole window
+// then this audio is excess latency which can be removed without
+// risking underruns.
+void AudioPlayer::UpdateCatchUp()
+{
+    int const cb_msec = GetAudioCodecCbMillis(GetAudioCodec());
+    int const samplerate = GetAudioCodecSampleRate(GetAudioCodec());
+    if (cb_msec <= 0 || samplerate <= 0)
+        return;
+
+    int level = GetFifoMSec();
+    if (GetStreamID() != 0 && !m_buffer.empty())
+        level += GetBufferedAudioMSec();
+
+    uint32_t const now = GETTIMESTAMP();
+    if (!m_cu_window_active)
+    {
+        m_cu_window_active = true;
+        m_cu_window_start = now;
+        m_cu_min_level_msec = level;
+    }
+    else
+    {
+        m_cu_min_level_msec = std::min(m_cu_min_level_msec, level);
+    }
+
+    if (W32_GEQ(now, m_cu_window_start + CATCHUP_WINDOW_MSEC))
+    {
+        // The lowest buffer level in this window already accounts for
+        // the jitter which occurred in this window. If the network's
+        // usual jitter is larger then keep the difference as well.
+        int const margin = std::max(0, GetJitterReserveMSec() - m_cu_window_max_jitter);
+        // keep two packets so timing variations between network and
+        // sound card do not cause underruns
+        int const excess = m_cu_min_level_msec - ((2 * cb_msec) + m_catchup_reserve_msec + margin);
+        if (excess >= cb_msec)
+        {
+            m_cu_excess_samples = static_cast<int>(static_cast<int64_t>(excess) * samplerate / 1000);
+            MYTRACE(TTEXT("User #%d, %d msec of excess latency in playout buffer\n"),
+                    m_userid, excess);
+        }
+        else
+        {
+            m_cu_excess_samples = 0;
+        }
+        m_cu_jitter_hist.push_back(m_cu_window_max_jitter);
+        if (m_cu_jitter_hist.size() > CATCHUP_JITTER_HISTORY_WINDOWS)
+            m_cu_jitter_hist.pop_front();
+
+        m_cu_window_start = now;
+        m_cu_min_level_msec = level;
+        m_cu_window_max_jitter = 0;
+    }
+
+    if (m_catchup_mode == AUDIOCATCHUP_SKIP && m_cu_excess_samples > 0)
+        SkipExcess();
+}
+
+void AudioPlayer::SkipExcess()
+{
+    int const cb_samples = GetAudioCodecCbSamples(GetAudioCodec());
+    int skipped = 0;
+    // always keep the newest packet
+    while (cb_samples > 0 && m_cu_excess_samples >= cb_samples && !m_buffer.empty() &&
+           W16_LT(m_play_pkt_no, m_buffer.rbegin()->first))
+    {
+        m_buffer.erase(m_play_pkt_no); // no-op if packet is missing
+        m_play_pkt_no++;
+        m_cu_excess_samples -= cb_samples;
+        skipped++;
+    }
+    MYTRACE_COND(skipped > 0, TTEXT("User #%d, skipped %d packets to reduce latency\n"),
+                 m_userid, skipped);
+    if (skipped > 0)
+        m_cu_fadein = true;
+    m_cu_excess_samples = 0;
+}
+
+bool AudioPlayer::PlaySpeedUp(short* output_buffer, int n_samples)
+{
+    int const channels = GetAudioCodecChannels(GetAudioCodec());
+    int const cb_samples = GetAudioCodecCbSamples(GetAudioCodec());
+    size_t const need = static_cast<size_t>(n_samples) * channels;
+
+    while (m_cu_fifo.size() < need && !m_buffer.empty())
+    {
+        // missing packets are excess latency as well, so skip them
+        // instead of concealing them
+        while (cb_samples > 0 && m_cu_excess_samples >= cb_samples &&
+               m_buffer.begin()->first != m_play_pkt_no &&
+               W16_LT(m_play_pkt_no, m_buffer.rbegin()->first))
+        {
+            m_play_pkt_no++;
+            m_cu_excess_samples -= cb_samples;
+        }
+
+        size_t const offset = m_cu_fifo.size();
+        m_cu_fifo.resize(offset + need);
+        DecodeNextPacket(&m_cu_fifo[offset], n_samples);
+        if (m_cu_excess_samples > 0)
+            CompressFifo(offset);
+    }
+
+    // Not enough audio for a whole callback is an underrun. Keep the
+    // remainder until more audio arrives (like the normal player which
+    // waits for the next packet) so the underrun is accounted for.
+    if (m_cu_fifo.size() < need)
+        return false;
+
+    std::copy(m_cu_fifo.begin(), m_cu_fifo.begin() + need, output_buffer);
+    m_cu_fifo.erase(m_cu_fifo.begin(), m_cu_fifo.begin() + need);
+    return true;
+}
+
+// Shorten the audio in the FIFO by removing one segment from the newly
+// decoded frame. Voiced audio is shortened by a whole number of pitch
+// periods found by cross-correlation and the cut is cross-faded
+// (synchronized overlap-add) so the voice keeps its pitch. Quiet
+// audio is shortened more aggressively.
+void AudioPlayer::CompressFifo(size_t newframe_offset)
+{
+    int const channels = GetAudioCodecChannels(GetAudioCodec());
+    int const samplerate = GetAudioCodecSampleRate(GetAudioCodec());
+    if (channels <= 0 || samplerate <= 0)
+        return;
+
+    int const total = static_cast<int>(m_cu_fifo.size() / channels);
+    int const start = static_cast<int>(newframe_offset / channels);
+    int const frame_len = total - start;
+    int const overlap = samplerate * 5 / 1000;       // 5 msec cross-fade
+    int const min_period = samplerate * 25 / 10000;  // 2.5 msec
+    if (m_cu_excess_samples < min_period)
+    {
+        m_cu_excess_samples = 0;
+        return;
+    }
+    if (frame_len <= 0 || total < overlap + min_period)
+        return;
+
+    auto mono = [&](int i) -> float
+    {
+        int sum = 0;
+        for (int c=0;c<channels;c++)
+            sum += m_cu_fifo[(static_cast<size_t>(i) * channels) + c];
+        return static_cast<float>(sum) / static_cast<float>(channels);
+    };
+
+    // loudness of the new frame
+    double energy = 0;
+    for (int i=start;i<total;i++)
+    {
+        float const v = mono(i);
+        energy += static_cast<double>(v) * v;
+    }
+    double const rms = std::sqrt(energy / frame_len);
+
+    int s = start;
+    int period = 0;
+    if (rms < 150.0) // below approx. -47 dBFS, i.e. pause in speech
+    {
+        period = std::min({ m_cu_excess_samples, (frame_len * 3) / 4, total - s - overlap });
+    }
+    else
+    {
+        int max_period = std::min({ samplerate * 15 / 1000, (frame_len * 2) / 5,
+                                    m_cu_excess_samples });
+        if (s + overlap + max_period > total)
+            s = std::max(0, total - overlap - max_period);
+        max_period = std::min(max_period, total - s - overlap);
+        if (max_period < min_period)
+            return;
+
+        std::vector<float> x(static_cast<size_t>(total - s));
+        for (int i=s;i<total;i++)
+            x[i - s] = mono(i);
+
+        double best = -2.0;
+        int best_period = min_period;
+        double e1 = 0;
+        for (int k=0;k<overlap;k++)
+            e1 += static_cast<double>(x[k]) * x[k];
+        for (int p=min_period;p<=max_period;p++)
+        {
+            double xy = 0;
+            double e2 = 0;
+            for (int k=0;k<overlap;k++)
+            {
+                xy += static_cast<double>(x[k]) * x[p + k];
+                e2 += static_cast<double>(x[p + k]) * x[p + k];
+            }
+            double const denom = std::sqrt((e1 * e2) + 1.0);
+            double const corr = xy / denom;
+            if (corr > best)
+            {
+                best = corr;
+                best_period = p;
+            }
+        }
+        // unvoiced audio: use a short cut to limit artefacts
+        period = (best < 0.3) ? min_period : best_period;
+    }
+
+    if (period <= 0 || s + period + overlap > total)
+        return;
+
+    for (int k=0;k<overlap;k++)
+    {
+        float const w = (static_cast<float>(k) + 0.5f) / static_cast<float>(overlap);
+        for (int c=0;c<channels;c++)
+        {
+            size_t const ia = (static_cast<size_t>(s + k) * channels) + c;
+            size_t const ib = (static_cast<size_t>(s + period + k) * channels) + c;
+            float const v = (m_cu_fifo[ia] * (1.0f - w)) + (m_cu_fifo[ib] * w);
+            m_cu_fifo[ia] = static_cast<short>(std::clamp(v, -32768.0f, 32767.0f));
+        }
+    }
+    auto const first = m_cu_fifo.begin() + (static_cast<ptrdiff_t>(s + overlap) * channels);
+    m_cu_fifo.erase(first, first + (static_cast<ptrdiff_t>(period) * channels));
+    m_cu_excess_samples -= period;
 }
 
 #if defined(ENABLE_SPEEX)

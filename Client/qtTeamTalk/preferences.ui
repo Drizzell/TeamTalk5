@@ -1371,6 +1371,27 @@
            </layout>
           </item>
           <item>
+           <layout class="QHBoxLayout" name="catchupLayout">
+            <item>
+             <widget class="QLabel" name="catchupLabel">
+              <property name="text">
+               <string>Latency after network outage</string>
+              </property>
+              <property name="buddy">
+               <cstring>catchupBox</cstring>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QComboBox" name="catchupBox">
+              <property name="accessibleName">
+               <string>Latency after network outage</string>
+              </property>
+             </widget>
+            </item>
+           </layout>
+          </item>
+          <item>
            <layout class="QHBoxLayout" name="horizontalLayout_6">
             <item>
              <spacer name="horizontalSpacer_9">

@@ -3298,6 +3298,8 @@ void MainWindow::processMyselfJoined(int channelid)
 {
     ui.channelsWidget->getChannel(channelid, m_mychannel);
 
+    updateLatencyCatchUp();
+
     // store channel for rejoin
     m_last_channel = m_mychannel;
 
@@ -3541,6 +3543,25 @@ void MainWindow::updateAudioStorage(bool enable, AudioStorageMode mode)
                 TT_SetUserMediaStorageDir(ttInst, users[i].nUserID, _W(QString()), nullptr, aff);
         }
     }
+}
+
+void MainWindow::applyLatencyCatchUp(int userid)
+{
+    AudioCatchUpMode mode = AudioCatchUpMode(ttSettings->value(SETTINGS_SOUND_LATENCYCATCHUP,
+                                                               SETTINGS_SOUND_LATENCYCATCHUP_DEFAULT).toInt());
+    TT_SetUserAudioStreamCatchUp(ttInst, userid, STREAMTYPE_VOICE, mode);
+}
+
+void MainWindow::updateLatencyCatchUp()
+{
+    int userCount = 0;
+    TT_GetServerUsers(ttInst, nullptr, &userCount);
+    if (userCount <= 0)
+        return;
+    QVector<User> users(userCount);
+    TT_GetServerUsers(ttInst, &users[0], &userCount);
+    for (int i=0;i<userCount;i++)
+        applyLatencyCatchUp(users[i].nUserID);
 }
 
 void MainWindow::updateAudioConfig()
@@ -4342,6 +4363,8 @@ void MainWindow::slotClientPreferences(bool /*checked =false */)
             ui.videogridWidget, &VideoGridWidget::slotNewVideoFrame);
 
     if(!b)return;
+
+    updateLatencyCatchUp();
 
 #if defined(QT_TEXTTOSPEECH_LIB)
     if (ttSettings->value(SETTINGS_TTS_ENGINE, SETTINGS_TTS_ENGINE_DEFAULT).toUInt() == TTSENGINE_QT)
@@ -7498,6 +7521,8 @@ void MainWindow::slotUserJoin(int channelid, const User& user)
     {
         playSoundEvent(SOUNDEVENT_NEWUSER);
     }
+
+    applyLatencyCatchUp(user.nUserID);
 
     //set use to mute if enabled
     TT_SetUserStereo(ttInst, user.nUserID, STREAMTYPE_VOICE,

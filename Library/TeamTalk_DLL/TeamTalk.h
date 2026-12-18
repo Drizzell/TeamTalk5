@@ -7605,6 +7605,51 @@ extern "C" {
                                                            IN INT32 nMSec);
 
     /**
+     * @brief How a user's audio playout buffer should get rid of
+     * latency which has built up, e.g. after a network outage.
+     *
+     * @see TT_SetUserAudioStreamCatchUp() */
+    typedef enum AudioCatchUpMode
+    {
+        /** @brief Never remove buffered audio (default). Latency
+         * which builds up after a network outage persists until the
+         * user stops transmitting. */
+        AUDIOCATCHUP_NONE = 0,
+        /** @brief Skip the excess audio at once. Latency is removed
+         * immediately but the skipped audio is lost. */
+        AUDIOCATCHUP_SKIP = 1,
+        /** @brief Play the excess audio slightly faster (pitch is
+         * preserved) until latency is back to normal. Pauses in
+         * speech are shortened first. */
+        AUDIOCATCHUP_SPEEDUP = 2
+    } AudioCatchUpMode;
+
+    /**
+     * @brief Remove latency which builds up in a user's audio
+     * playout buffer.
+     *
+     * The audio player plays one packet per sound card callback, so
+     * if audio packets are delayed and then delivered in a burst (as
+     * happens on Wi-Fi) or packets are lost, then the extra buffered
+     * audio becomes a permanent delay. With catch-up enabled the
+     * player monitors the lowest amount of buffered audio over 2
+     * seconds and removes what exceeds two packets, the recurring
+     * network jitter and the fixed
+     * delay set by TT_SetUserJitterControl().
+     *
+     * @param lpTTInstance Pointer to client instance created by
+     * #TT_InitTeamTalk.
+     * @param nUserID The ID of the user.
+     * @param uStreamType Either #STREAMTYPE_VOICE or
+     * #STREAMTYPE_MEDIAFILE_AUDIO.
+     * @param nMode The catch-up mode, see #AudioCatchUpMode.
+     * @see TT_SetUserAudioStreamBufferSize() */
+    TEAMTALKDLL_API TTBOOL TT_SetUserAudioStreamCatchUp(IN TTInstance* lpTTInstance,
+                                                        IN INT32 nUserID,
+                                                        IN StreamTypes uStreamType,
+                                                        IN AudioCatchUpMode nMode);
+
+    /**
      * @brief Extract the raw audio associated with the event
      * #CLIENTEVENT_USER_AUDIOBLOCK.
      *
